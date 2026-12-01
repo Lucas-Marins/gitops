@@ -13,10 +13,3 @@ automations:
   - disk_usage
   - diagnostics
   created_by: ai_task_agent
-- id: server_uptime_check
-  name: Server Uptime Check
-  description: No existing automation in the catalog checks system uptime. The available
-    automation only handles filesystem utilization, which is unrelated to uptime monitoring.
-  type: ansible_tasks
-  file: playbooks/generated/server_uptime_check_20261201T224450964892501.yml
-  created_by: ai_task_agent

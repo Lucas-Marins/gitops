@@ -1,0 +1,6 @@
+-   args:
+        executable: /bin/bash
+    changed_when: false
+    name: Check system uptime
+    register: uptime_result
+    shell: uptime

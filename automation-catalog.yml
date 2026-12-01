@@ -13,4 +13,10 @@ automations:
   - disk_usage
   - diagnostics
   created_by: ai_task_agent
-
+- id: unknown_request_handler
+  name: Unknown Request Handler
+  description: User request 'eawr' is unclear and does not match any available automation
+    capabilities.
+  type: ansible_tasks
+  file: playbooks/generated/unknown_request_handler_20261201T223804043134187.yml
+  created_by: ai_task_agent

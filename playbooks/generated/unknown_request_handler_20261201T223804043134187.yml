@@ -1,0 +1,5 @@
+-   changed_when: false
+    debug:
+        msg: 'Received unknown request: eawr. Please provide a clear and specific
+            automation requirement.'
+    name: Handle unknown request

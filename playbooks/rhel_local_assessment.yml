@@ -363,6 +363,7 @@
 
           ao_dnf_queries_successful: "{{ cve_dnf_queries_successful | bool }}"
 
-          ao_patch_candidate_detected: "{{ cve_remediation_candidate | bool }}"
+          ao_patch_candidate_detected: >-
+           {{ 'true' if (cve_remediation_candidate | bool) else 'false' }}
 
           ao_triage_evidence: "{{ cve_triage_evidence }}"

@@ -10,88 +10,81 @@
 
     cve_test_id: "{{ cve_id | lower | regex_replace('[^a-z0-9]', '') }}"
 
-    cve_workdir: "/var/tmp/aap-cve-container-test-{{ cve_test_id }}"
+    cve_vulnerable_container: "cve-{{ cve_test_id }}-vulnerable"
+    cve_patched_container: "cve-{{ cve_test_id }}-patched"
 
     cve_vulnerable_image: "localhost/aap-cve-{{ cve_test_id }}:vulnerable"
-
     cve_patched_image: "localhost/aap-cve-{{ cve_test_id }}:patched"
-
-    cve_entitlement_mount: "/usr/share/rhel/secrets:/run/secrets:ro"
 
   tasks:
 
-    - name: Initialize test result
+    - name: Initialize container test results
       ansible.builtin.set_fact:
         cve_test_passed: false
         cve_test_failure_reason: "Container test not completed"
         cve_pre_patch_version: "not executed"
         cve_post_patch_version: "not executed"
+        cve_advisory_id: "unknown"
+        cve_test_packages: []
 
-    - name: Execute container test
+    - name: Execute isolated CVE remediation test
       block:
 
-        # -----------------------------------------------------
-        # 1. INPUT VALIDATION
-        # -----------------------------------------------------
+        # =====================================================
+        # 1. VALIDATE INPUTS
+        # =====================================================
 
-        - name: Validate incoming variables
+        - name: Validate required launch variables
           ansible.builtin.assert:
             that:
               - cve_id is defined
+              - cve_id is match('^CVE-[0-9]{4}-[0-9]+$')
               - cve_advisory_ids is defined
               - cve_package_results is defined
               - cve_patch_candidate is defined
               - cve_patch_candidate | bool
-            fail_msg: "Assessment did not authorize a container test."
+            fail_msg: "Assessment did not authorize the container test."
 
-        # -----------------------------------------------------
-        # 2. NORMALIZE INPUT ARRAYS
-        # -----------------------------------------------------
+        # =====================================================
+        # 2. NORMALIZE INPUT DATA
+        # =====================================================
 
-        - name: Normalize package and advisory data
+        - name: Normalize assessment data
           ansible.builtin.set_fact:
-            cve_package_data: >-
-              {{
-                cve_package_results
-                if (
-                  cve_package_results is sequence
-                  and cve_package_results is not string
-                )
-                else (cve_package_results | from_json)
-              }}
-
             cve_advisory_data: >-
               {{
                 cve_advisory_ids
-                if (
-                  cve_advisory_ids is sequence
-                  and cve_advisory_ids is not string
-                )
+                if cve_advisory_ids is sequence
+                   and cve_advisory_ids is not string
                 else (cve_advisory_ids | from_json)
               }}
 
-        - name: Validate initial advisory scope
+            cve_package_data: >-
+              {{
+                cve_package_results
+                if cve_package_results is sequence
+                   and cve_package_results is not string
+                else (cve_package_results | from_json)
+              }}
+
+        - name: Validate advisory information
           ansible.builtin.assert:
             that:
               - cve_advisory_data | length == 1
               - cve_package_data | length > 0
             fail_msg: >-
-              This initial implementation expects one confirmed
-              advisory and at least one affected package.
+              Initial implementation expects one confirmed advisory
+              and at least one affected package.
 
-        - name: Select advisory
+        - name: Select advisory for testing
           ansible.builtin.set_fact:
             cve_advisory_id: "{{ cve_advisory_data[0] }}"
 
-        # -----------------------------------------------------
-        # 3. BUILD PACKAGE SPECIFICATIONS FROM ASSESSMENT
-        # -----------------------------------------------------
+        # =====================================================
+        # 3. PREPARE EXACT VULNERABLE PACKAGE VERSIONS
+        # =====================================================
 
-        - name: Initialize test package list
-          ansible.builtin.set_fact:
-            cve_test_packages: []
-
-        - name: Build exact vulnerable package specifications
+        - name: Identify installed affected packages
           ansible.builtin.set_fact:
             cve_test_packages: >-
               {{
@@ -101,7 +94,8 @@
                     'version': item.installed_records[0].version,
                     'release': item.installed_records[0].release,
                     'arch': item.installed_records[0].arch,
-                    'nevra':
+                    'epoch': item.installed_records[0].epoch,
+                    'spec':
                       item.package_name ~ '-'
                       ~ item.installed_records[0].version ~ '-'
                       ~ item.installed_records[0].release ~ '.'
@@ -112,353 +106,523 @@
           loop: "{{ cve_package_data }}"
           when:
             - item.package_name_installed | bool
-            - item.installed_records | length > 0
+            - item.installed_records | default([]) | length > 0
 
-        - name: Validate packages to be reproduced
+        - name: Validate package versions
           ansible.builtin.assert:
             that:
               - cve_test_packages | length > 0
-            fail_msg: "No installed vulnerable packages were provided."
+              - item.epoch is none or item.epoch == 0 or item.epoch == '0'
+            fail_msg: >-
+              No valid package baseline was found or a non-zero epoch
+              requires an explicit package specification.
+          loop: "{{ cve_test_packages }}"
 
-        - name: Extract package names and NEVRAs
+        - name: Extract package names and exact versions
           ansible.builtin.set_fact:
             cve_test_package_names: >-
               {{ cve_test_packages | map(attribute='name') | list }}
 
             cve_test_package_specs: >-
-              {{ cve_test_packages | map(attribute='nevra') | list }}
+              {{ cve_test_packages | map(attribute='spec') | list }}
 
-        # -----------------------------------------------------
-        # 4. BUILDER PREREQUISITES
-        # -----------------------------------------------------
+        # =====================================================
+        # 4. CHECK BUILDER TOOLS
+        # =====================================================
 
-        - name: Verify Podman
+        - name: Verify Podman installation
           ansible.builtin.command:
-            cmd: podman --version
+            argv:
+              - podman
+              - --version
           changed_when: false
 
-        - name: Verify Grype
+        - name: Verify Grype installation
           ansible.builtin.command:
-            cmd: grype version
+            argv:
+              - grype
+              - version
           changed_when: false
 
-        - name: Verify Red Hat entitlement directory
-          ansible.builtin.stat:
-            path: /usr/share/rhel/secrets
-          register: cve_entitlement_directory
+        # =====================================================
+        # 5. CLEAN PREVIOUS TEST EXECUTIONS
+        # =====================================================
 
-        - name: Validate entitlement access
-          ansible.builtin.assert:
-            that:
-              - cve_entitlement_directory.stat.exists
-            fail_msg: >-
-              Red Hat entitlement mount is unavailable.
-              UBI builds may not have access to RHEL AppStream.
-
-        # -----------------------------------------------------
-        # 5. VERIFY VULNERABLE VERSIONS ARE AVAILABLE
-        # -----------------------------------------------------
-
-        - name: Check vulnerable package versions in UBI repositories
+        - name: Remove previous vulnerable test container
           ansible.builtin.command:
-            cmd: >-
-              podman run --rm
-              {{ cve_base_image }}
-              dnf list --showduplicates
-              {{ cve_test_package_names | join(' ') }}
+            argv:
+              - podman
+              - rm
+              - -f
+              - "{{ cve_vulnerable_container }}"
+          register: cve_old_vulnerable_container
+          changed_when: false
+          failed_when: false
+
+        - name: Remove previous patched test container
+          ansible.builtin.command:
+            argv:
+              - podman
+              - rm
+              - -f
+              - "{{ cve_patched_container }}"
+          register: cve_old_patched_container
+          changed_when: false
+          failed_when: false
+
+        - name: Remove previous vulnerable test image
+          ansible.builtin.command:
+            argv:
+              - podman
+              - rmi
+              - -f
+              - "{{ cve_vulnerable_image }}"
+          changed_when: false
+          failed_when: false
+
+        - name: Remove previous patched test image
+          ansible.builtin.command:
+            argv:
+              - podman
+              - rmi
+              - -f
+              - "{{ cve_patched_image }}"
+          changed_when: false
+          failed_when: false
+
+        # =====================================================
+        # 6. PULL UBI IMAGE AND VERIFY REPOSITORIES
+        # =====================================================
+
+        - name: Pull UBI 9 base image
+          ansible.builtin.command:
+            argv:
+              - podman
+              - pull
+              - "{{ cve_base_image }}"
+          changed_when: true
+
+        - name: Verify vulnerable RPM versions are available
+          ansible.builtin.command:
+            argv: >-
+              {{
+                [
+                  'podman',
+                  'run',
+                  '--rm',
+                  cve_base_image,
+                  'dnf',
+                  'list',
+                  '--showduplicates'
+                ] + cve_test_package_names
+              }}
           register: cve_repository_check
           changed_when: false
 
-        - name: Validate exact vulnerable versions are available
+        - name: Confirm original RPM versions are available
           ansible.builtin.assert:
             that:
               - (item.version ~ '-' ~ item.release) in cve_repository_check.stdout
             fail_msg: >-
-              Vulnerable RPM {{ item.nevra }} is not available
-              from the repositories accessible to UBI.
-              A versioned repository or archived RPM is required.
+              Original vulnerable package {{ item.spec }}
+              is not available inside the UBI container.
           loop: "{{ cve_test_packages }}"
 
-        # -----------------------------------------------------
-        # 6. PREPARE AUTOMATIC BUILD DIRECTORY
-        # -----------------------------------------------------
+        # =====================================================
+        # 7. START VULNERABLE CONTAINER
+        # =====================================================
 
-        - name: Create temporary build context
-          ansible.builtin.file:
-            path: "{{ cve_workdir }}"
-            state: directory
-            mode: "0700"
+        - name: Create vulnerable test container
+          ansible.builtin.command:
+            argv:
+              - podman
+              - run
+              - --detach
+              - --name
+              - "{{ cve_vulnerable_container }}"
+              - "{{ cve_base_image }}"
+              - /bin/bash
+              - -c
+              - "while true; do sleep 3600; done"
+          register: cve_vulnerable_container_run
 
-        # -----------------------------------------------------
-        # 7. GENERATE VULNERABLE CONTAINERFILE
-        # -----------------------------------------------------
+          changed_when: true
 
-        - name: Generate vulnerable Containerfile
-          ansible.builtin.copy:
-            dest: "{{ cve_workdir }}/Containerfile.vulnerable"
-            mode: "0600"
-            content: |
-              FROM {{ cve_base_image }}
-              RUN dnf -y install python3 {{ cve_test_package_specs | join(' ') }} && \
-                  dnf clean all
+        # =====================================================
+        # 8. INSTALL ORIGINAL VULNERABLE PACKAGES
+        # =====================================================
 
-        # -----------------------------------------------------
-        # 8. BUILD VULNERABLE IMAGE AUTOMATICALLY
-        # -----------------------------------------------------
+        - name: Install exact vulnerable package versions
+          ansible.builtin.command:
+            argv: >-
+              {{
+                [
+                  'podman',
+                  'exec',
+                  cve_vulnerable_container,
+                  'dnf',
+                  '-y',
+                  'install',
+                  'python3'
+                ] + cve_test_package_specs
+              }}
+          register: cve_vulnerable_install
+          changed_when: true
 
-        - name: Build vulnerable test image
-          containers.podman.podman_image:
-            name: "{{ cve_vulnerable_image }}"
-            state: build
-            path: "{{ cve_workdir }}"
-            force: true
-            build:
-              file: "{{ cve_workdir }}/Containerfile.vulnerable"
-              volume:
-                - "{{ cve_entitlement_mount }}"
-              force_rm: true
-              rm: true
+        - name: Collect vulnerable container RPM versions
+          ansible.builtin.command:
+            argv: >-
+              {{
+                [
+                  'podman',
+                  'exec',
+                  cve_vulnerable_container,
+                  'rpm',
+                  '-q',
+                  '--qf',
+                  '%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n'
+                ] + cve_test_package_names
+              }}
+          register: cve_pre_rpm
+          changed_when: false
 
-
-        # -----------------------------------------------------
-        # 9. PRE-PATCH PACKAGE VERIFICATION
-        # -----------------------------------------------------
-
-        - name: Run pre-patch package verification
-          containers.podman.podman_container:
-            name: "cve-{{ cve_test_id }}-precheck"
-            image: "{{ cve_vulnerable_image }}"
-            command: >-
-              rpm -q --qf '%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n'
-              {{ cve_test_package_names | join(' ') }}
-            detach: false
-            rm: true
-          register: cve_precheck
-
-        - name: Verify vulnerable packages match original versions
+        - name: Confirm vulnerable versions were reproduced
           ansible.builtin.assert:
             that:
-              - item.nevra is defined
-              - (item.name ~ '|' ~ item.version ~ '|' ~ item.release) in cve_precheck.stdout
+              - >-
+                (
+                  item.name ~ '|'
+                  ~ item.version ~ '|'
+                  ~ item.release ~ '|'
+                  ~ item.arch
+                ) in cve_pre_rpm.stdout_lines
             fail_msg: >-
-              The vulnerable package baseline could not be reproduced:
-              {{ item.nevra }}
+              Could not reproduce vulnerable package version:
+              {{ item.spec }}
           loop: "{{ cve_test_packages }}"
 
-        - name: Record pre-patch package versions
+        - name: Save pre-patch package versions
           ansible.builtin.set_fact:
-            cve_pre_patch_version: "{{ cve_precheck.stdout }}"
+            cve_pre_patch_version: "{{ cve_pre_rpm.stdout }}"
 
-        # -----------------------------------------------------
-        # 10. SCAN VULNERABLE IMAGE
-        # -----------------------------------------------------
+        # =====================================================
+        # 9. COMMIT VULNERABLE CONTAINER AS IMAGE
+        # =====================================================
+
+        - name: Create vulnerable test image
+          ansible.builtin.command:
+            argv:
+              - podman
+              - commit
+              - "{{ cve_vulnerable_container }}"
+              - "{{ cve_vulnerable_image }}"
+          changed_when: true
+
+        # =====================================================
+        # 10. UPDATE GRYPE DATABASE AND SCAN BASELINE
+        # =====================================================
 
         - name: Update Grype vulnerability database
           ansible.builtin.command:
-            cmd: grype db update
+            argv:
+              - grype
+              - db
+              - update
           changed_when: true
 
-        - name: Scan vulnerable image
+        - name: Scan vulnerable image with Grype
           ansible.builtin.command:
             argv:
               - grype
-              - "{{ cve_vulnerable_image }}"
+              - "podman:{{ cve_vulnerable_image }}"
               - --output
               - json
-          register: cve_grype_pre
+          register: cve_grype_pre_scan
           changed_when: false
 
-        - name: Confirm CVE is detected in vulnerable image
-          ansible.builtin.assert:
-            that:
-              - cve_id in cve_grype_pre.stdout
-            fail_msg: >-
-              Grype did not identify the CVE in the vulnerable baseline.
-              The container test cannot prove remediation yet.
-
-        # -----------------------------------------------------
-        # 11. GENERATE PATCHED CONTAINERFILE
-        # -----------------------------------------------------
-
-        - name: Generate patched Containerfile
-          ansible.builtin.copy:
-            dest: "{{ cve_workdir }}/Containerfile.patched"
-            mode: "0600"
-            content: |
-              FROM {{ cve_vulnerable_image }}
-              RUN dnf -y update-minimal --advisory={{ cve_advisory_id }} && \
-                  dnf clean all
-
-        # -----------------------------------------------------
-        # 12. BUILD PATCHED IMAGE AUTOMATICALLY
-        # -----------------------------------------------------
-
-
-        - name: Build patched image
-          containers.podman.podman_image:
-            name: "{{ cve_patched_image }}"
-            state: build
-            path: "{{ cve_workdir }}"
-            force: true
-            build:
-              file: "{{ cve_workdir }}/Containerfile.patched"
-              volume:
-                - "{{ cve_entitlement_mount }}"
-              force_rm: true
-              rm: true
-
-
-        # -----------------------------------------------------
-        # 13. POST-PATCH VERIFICATION
-        # -----------------------------------------------------
-
-        - name: Verify patched package versions
-          containers.podman.podman_container:
-            name: "cve-{{ cve_test_id }}-postcheck"
-            image: "{{ cve_patched_image }}"
-            command: >-
-              rpm -q --qf '%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n'
-              {{ cve_test_package_names | join(' ') }}
-            detach: false
-            rm: true
-          register: cve_postcheck
-
-        - name: Record post-patch package versions
+        - name: Parse vulnerable image scan
           ansible.builtin.set_fact:
-            cve_post_patch_version: "{{ cve_postcheck.stdout }}"
+            cve_grype_pre_report: "{{ cve_grype_pre_scan.stdout | from_json }}"
 
-        - name: Verify each affected package was updated
+        - name: Extract CVE identifiers from vulnerable image
+          ansible.builtin.set_fact:
+            cve_grype_pre_ids: >-
+              {{
+                cve_grype_pre_report.matches | default([])
+                | map(attribute='vulnerability')
+                | map(attribute='id')
+                | list
+              }}
+
+        - name: Confirm CVE exists in vulnerable image
           ansible.builtin.assert:
             that:
-              - item.name in cve_postcheck.stdout
-              - (item.name ~ '|' ~ item.version ~ '|' ~ item.release)
-                not in cve_postcheck.stdout
+              - cve_id in cve_grype_pre_ids
             fail_msg: >-
-              Package {{ item.name }} was not updated from its vulnerable version.
+              {{ cve_id }} was not detected in the vulnerable
+              baseline image. Test cannot be approved.
+
+        # =====================================================
+        # 11. START PATCHED CONTAINER
+        # =====================================================
+
+        - name: Create patched test container from vulnerable image
+          ansible.builtin.command:
+            argv:
+              - podman
+              - run
+              - --detach
+              - --name
+              - "{{ cve_patched_container }}"
+              - "{{ cve_vulnerable_image }}"
+              - /bin/bash
+              - -c
+              - "while true; do sleep 3600; done"
+          changed_when: true
+
+        # =====================================================
+        # 12. APPLY RED HAT ADVISORY INSIDE CONTAINER
+        # =====================================================
+
+        - name: Apply security advisory to test container
+          ansible.builtin.command:
+            argv:
+              - podman
+              - exec
+              - "{{ cve_patched_container }}"
+              - dnf
+              - -y
+              - update-minimal
+              - "--advisory={{ cve_advisory_id }}"
+          register: cve_patch_transaction
+          changed_when: true
+
+        # =====================================================
+        # 13. VERIFY PATCHED RPM VERSIONS
+        # =====================================================
+
+        - name: Collect patched container RPM versions
+          ansible.builtin.command:
+            argv: >-
+              {{
+                [
+                  'podman',
+                  'exec',
+                  cve_patched_container,
+                  'rpm',
+                  '-q',
+                  '--qf',
+                  '%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n'
+                ] + cve_test_package_names
+              }}
+          register: cve_post_rpm
+          changed_when: false
+
+        - name: Confirm affected packages were updated
+          ansible.builtin.assert:
+            that:
+              - (item.name ~ '|') in cve_post_rpm.stdout
+              - >-
+                (
+                  item.name ~ '|'
+                  ~ item.version ~ '|'
+                  ~ item.release ~ '|'
+                  ~ item.arch
+                ) not in cve_post_rpm.stdout_lines
+            fail_msg: >-
+              Package {{ item.name }} was not updated
+              from its original vulnerable version.
           loop: "{{ cve_test_packages }}"
 
-        # -----------------------------------------------------
-        # 14. VERIFY ADVISORY IN THE PATCHED IMAGE
-        # -----------------------------------------------------
+        - name: Save post-patch package versions
+          ansible.builtin.set_fact:
+            cve_post_patch_version: "{{ cve_post_rpm.stdout }}"
 
-        - name: Verify advisory is listed as installed
-          containers.podman.podman_container:
-            name: "cve-{{ cve_test_id }}-advisory-check"
-            image: "{{ cve_patched_image }}"
-            command: "dnf updateinfo list security --installed"
-            detach: false
-            rm: true
-          register: cve_advisory_post
+        # =====================================================
+        # 14. VERIFY INSTALLED SECURITY ADVISORY
+        # =====================================================
 
-        - name: Validate installed advisory
+        - name: Query installed security advisories
+          ansible.builtin.command:
+            argv:
+              - podman
+              - exec
+              - "{{ cve_patched_container }}"
+              - dnf
+              - updateinfo
+              - list
+              - security
+              - --installed
+          register: cve_installed_advisory_check
+          changed_when: false
+          failed_when: false
+
+        - name: Verify advisory appears as installed
           ansible.builtin.assert:
             that:
-              - cve_advisory_id in cve_advisory_post.stdout
+              - cve_advisory_id in cve_installed_advisory_check.stdout
             fail_msg: >-
-              The expected advisory was not found in the
-              installed security advisory metadata.
+              Advisory {{ cve_advisory_id }} was not reported
+              as installed in the patched container.
 
-        # -----------------------------------------------------
+        # =====================================================
         # 15. APPLICATION SMOKE TEST
-        # -----------------------------------------------------
+        # =====================================================
 
         - name: Execute Insights Core import smoke test
-          containers.podman.podman_container:
-            name: "cve-{{ cve_test_id }}-smoketest"
-            image: "{{ cve_patched_image }}"
-            command: >-
-              python3 -c
-              "import insights; print('INSIGHTS_CORE_SMOKE_TEST_OK')"
-            detach: false
-            rm: true
-          register: cve_smoketest
+          ansible.builtin.command:
+            argv:
+              - podman
+              - exec
+              - "{{ cve_patched_container }}"
+              - python3
+              - -c
+              - "import insights; print('INSIGHTS_CORE_SMOKE_TEST_OK')"
+          register: cve_smoke_test
+          changed_when: false
 
-        - name: Validate smoke test
+        - name: Confirm Insights Core smoke test passed
           ansible.builtin.assert:
             that:
-              - "'INSIGHTS_CORE_SMOKE_TEST_OK' in cve_smoketest.stdout"
+              - "'INSIGHTS_CORE_SMOKE_TEST_OK' in cve_smoke_test.stdout"
             fail_msg: "Insights Core smoke test failed."
 
-        # -----------------------------------------------------
-        # 16. SCAN PATCHED IMAGE
-        # -----------------------------------------------------
+        # =====================================================
+        # 16. COMMIT PATCHED CONTAINER AS IMAGE
+        # =====================================================
+
+        - name: Create patched test image
+          ansible.builtin.command:
+            argv:
+              - podman
+              - commit
+              - "{{ cve_patched_container }}"
+              - "{{ cve_patched_image }}"
+          changed_when: true
+
+        # =====================================================
+        # 17. SCAN PATCHED IMAGE WITH GRYPE
+        # =====================================================
 
         - name: Scan patched image with Grype
           ansible.builtin.command:
             argv:
               - grype
-              - "{{ cve_patched_image }}"
+              - "podman:{{ cve_patched_image }}"
               - --output
               - json
-          register: cve_grype_post
+          register: cve_grype_post_scan
           changed_when: false
 
-        - name: Validate CVE is absent from patched image
+        - name: Parse patched image scan
+          ansible.builtin.set_fact:
+            cve_grype_post_report: "{{ cve_grype_post_scan.stdout | from_json }}"
+
+        - name: Extract CVE identifiers from patched image
+          ansible.builtin.set_fact:
+            cve_grype_post_ids: >-
+              {{
+                cve_grype_post_report.matches | default([])
+                | map(attribute='vulnerability')
+                | map(attribute='id')
+                | list
+              }}
+
+        - name: Confirm CVE is absent from patched image
           ansible.builtin.assert:
             that:
-              - cve_id not in cve_grype_post.stdout
+              - cve_id not in cve_grype_post_ids
             fail_msg: >-
               {{ cve_id }} is still detected in the patched image.
 
-        # -----------------------------------------------------
-        # 17. TEST RESULT
-        # -----------------------------------------------------
+        # =====================================================
+        # 18. MARK TEST AS PASSED
+        # =====================================================
 
-        - name: Mark container test as successful
+        - name: Mark container test as passed
           ansible.builtin.set_fact:
             cve_test_passed: true
             cve_test_failure_reason: ""
 
       rescue:
 
-        - name: Record container test failure
+        - name: Capture container test failure
           ansible.builtin.set_fact:
             cve_test_passed: false
             cve_test_failure_reason: >-
               {{
                 ansible_failed_result.msg
-                | default('Container test failed. Review job output.')
+                | default('Container test failed. Check AAP execution output.')
               }}
 
       always:
 
-        # -----------------------------------------------------
-        # 18. AUTOMATIC CLEANUP
-        # -----------------------------------------------------
+        # =====================================================
+        # 19. AUTOMATIC CLEANUP
+        # =====================================================
 
-        - name: Remove temporary test images
-          containers.podman.podman_image:
-            name: "{{ item }}"
-            state: absent
-          loop:
-            - "{{ cve_vulnerable_image }}"
-            - "{{ cve_patched_image }}"
+        - name: Remove vulnerable container
+          ansible.builtin.command:
+            argv:
+              - podman
+              - rm
+              - -f
+              - "{{ cve_vulnerable_container }}"
+          changed_when: false
           failed_when: false
 
-        - name: Remove temporary build context
-          ansible.builtin.file:
-            path: "{{ cve_workdir }}"
-            state: absent
+        - name: Remove patched container
+          ansible.builtin.command:
+            argv:
+              - podman
+              - rm
+              - -f
+              - "{{ cve_patched_container }}"
+          changed_when: false
+          failed_when: false
 
-        # -----------------------------------------------------
-        # 19. PUBLISH RESULTS TO ORCHESTRATOR
-        # -----------------------------------------------------
+        - name: Remove vulnerable test image
+          ansible.builtin.command:
+            argv:
+              - podman
+              - rmi
+              - -f
+              - "{{ cve_vulnerable_image }}"
+          changed_when: false
+          failed_when: false
+
+        - name: Remove patched test image
+          ansible.builtin.command:
+            argv:
+              - podman
+              - rmi
+              - -f
+              - "{{ cve_patched_image }}"
+          changed_when: false
+          failed_when: false
+
+        # =====================================================
+        # 20. PUBLISH RESULTS TO AUTOMATION ORCHESTRATOR
+        # =====================================================
 
         - name: Publish container test artifacts
           ansible.builtin.set_stats:
             aggregate: false
             per_host: false
             data:
+
               ao_safe_to_deploy: >-
-                {{ 'true' if (cve_test_passed | bool) else 'false' }}
+                {{ 'true' if cve_test_passed | bool else 'false' }}
 
               ao_test_result: >-
                 {{ 'passed' if cve_test_passed | bool else 'failed' }}
 
+              ao_test_cve: "{{ cve_id | default('unknown') }}"
+
+              ao_test_advisory: "{{ cve_advisory_id | default('unknown') }}"
+
               ao_pre_patch_version: "{{ cve_pre_patch_version }}"
+
               ao_post_patch_version: "{{ cve_post_patch_version }}"
 
               ao_test_failure_reason: "{{ cve_test_failure_reason }}"
-
-              ao_test_cve: "{{ cve_id }}"
-              ao_test_advisory: "{{ cve_advisory_id | default('unknown') }}"

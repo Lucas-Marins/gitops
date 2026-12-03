@@ -9,152 +9,119 @@
   tasks:
 
     # =========================================================
-    # 1. VALIDATE INPUT VARIABLES
+    # 1. VALIDATE INPUTS
     # =========================================================
 
     - name: Validate required launch variables
       ansible.builtin.assert:
         that:
           - cve_requested_hostname is defined
-          - cve_requested_hostname | string | length > 0
+          - cve_requested_hostname | length > 0
           - cve_requested_id is defined
           - cve_requested_id is match('^CVE-[0-9]{4}-[0-9]+$')
-          - cve_triage is defined
-          - cve_triage is mapping or (cve_triage is string and cve_triage | trim | length > 0)
-        fail_msg: >-
-          Missing or invalid launch variables.
-          Expected cve_requested_hostname, cve_requested_id
-          and cve_triage.
+          - cve_investigation_raw is defined
+          - cve_investigation_raw is string or cve_investigation_raw is mapping
+        fail_msg: "Missing or invalid CVE investigation inputs."
 
     # =========================================================
-    # 2. NORMALIZE AGENT 2 OUTPUT
+    # 2. PARSE AGENT 1 JSON
     # =========================================================
 
-    - name: Normalize Agent 2 triage output
+    - name: Parse CVE investigation result
       ansible.builtin.set_fact:
-        cve_triage_data: >-
+        cve_investigation: >-
           {{
-            cve_triage
-            if cve_triage is mapping
-            else (cve_triage | from_json)
+            cve_investigation_raw
+            if cve_investigation_raw is mapping
+            else (cve_investigation_raw | trim | from_json)
           }}
 
     # =========================================================
-    # 3. VALIDATE INVESTIGATION DATA
+    # 3. VALIDATE ORIGINAL INVESTIGATION
     # =========================================================
 
-    - name: Validate Agent 2 decision and investigation data
+    - name: Validate Lightspeed investigation
       ansible.builtin.assert:
         that:
-          - cve_triage_data is mapping
-
-          - cve_triage_data.route | default('') == 'rhel_assessment'
-
-          - (cve_triage_data.investigated_hostname | default('') | lower) == (cve_requested_hostname | lower)
-
-          - cve_triage_data.investigated_cve_id | default('') == cve_requested_id
-
-          - cve_triage_data.system_uuid | default('') | length > 0
-
-          - cve_triage_data.affected_status | default('') == 'affected'
-
-          - cve_triage_data.investigation_status | default('') == 'completed'
-
-          - not (cve_triage_data.requires_manual_review | default(true) | bool)
-
-          - cve_triage_data.affected_packages is sequence
-
-          - cve_triage_data.affected_packages is not string
-
-          - cve_triage_data.affected_packages | length > 0
-
-          - cve_triage_data.host_advisories is sequence
-
-          - cve_triage_data.host_advisories is not string
-
+          - cve_investigation.system_identified | bool
+          - cve_investigation.target_hostname | lower == cve_requested_hostname | lower
+          - cve_investigation.cve_id == cve_requested_id
+          - cve_investigation.system_uuid | default('') | length > 0
+          - cve_investigation.affected_status == 'affected'
+          - cve_investigation.investigation_status == 'completed'
+          - not (cve_investigation.requires_manual_review | bool)
+          - cve_investigation.affected_packages is sequence
+          - cve_investigation.affected_packages is not string
+          - cve_investigation.affected_packages | length > 0
+          - cve_investigation.host_advisories is sequence
+          - cve_investigation.host_advisories is not string
         fail_msg: >-
-          The Agent 2 result is incomplete, inconsistent or
-          not authorized for the RHEL assessment route.
+          The Lightspeed investigation is incomplete,
+          inconsistent or not eligible for local assessment.
 
     # =========================================================
-    # 4. MAP INVESTIGATION DATA
+    # 4. MAP AGENT 1 DATA
     # =========================================================
 
-    - name: Map triage information to assessment variables
+    - name: Map investigation data
       ansible.builtin.set_fact:
-        cve_investigated_hostname: "{{ cve_triage_data.investigated_hostname }}"
-        cve_investigated_id: "{{ cve_triage_data.investigated_cve_id }}"
-        cve_system_uuid: "{{ cve_triage_data.system_uuid }}"
-        cve_lightspeed_rhel_version: "{{ cve_triage_data.rhel_version | default('unknown') }}"
-        cve_affected_status: "{{ cve_triage_data.affected_status }}"
-        cve_affected_packages: "{{ cve_triage_data.affected_packages }}"
-        cve_host_advisories: "{{ cve_triage_data.host_advisories }}"
-        cve_investigation_status: "{{ cve_triage_data.investigation_status }}"
-        cve_requires_manual_review: "{{ cve_triage_data.requires_manual_review | bool }}"
-        cve_triage_reason: "{{ cve_triage_data.reason | default('') }}"
+        cve_investigated_hostname: "{{ cve_investigation.target_hostname }}"
+        cve_investigated_id: "{{ cve_investigation.cve_id }}"
+        cve_system_uuid: "{{ cve_investigation.system_uuid }}"
+        cve_lightspeed_rhel_version: "{{ cve_investigation.rhel_version | default('unknown') }}"
+        cve_affected_status: "{{ cve_investigation.affected_status }}"
+        cve_affected_packages: "{{ cve_investigation.affected_packages }}"
+        cve_host_advisories: "{{ cve_investigation.host_advisories }}"
+        cve_severity: "{{ cve_investigation.severity | default('unknown') }}"
+        cve_cvss_score: "{{ cve_investigation.cvss_score | default(none) }}"
+        cve_triage_evidence: "{{ cve_investigation.evidence | default([]) }}"
 
     # =========================================================
-    # 5. VALIDATE ACTUAL INVENTORY TARGET
+    # 5. VALIDATE ACTUAL TARGET
     # =========================================================
 
-    - name: Normalize hostnames for comparison
-      ansible.builtin.set_fact:
-        cve_requested_hostname_normalized: "{{ cve_requested_hostname | lower }}"
-        cve_actual_hostnames:
-          - "{{ ansible_hostname | lower }}"
-          - "{{ inventory_hostname | lower }}"
-          - "{{ ansible_fqdn | lower }}"
-
-    - name: Validate that inventory target is the requested host
+    - name: Validate actual managed hostname
       ansible.builtin.assert:
         that:
-          - cve_requested_hostname_normalized in cve_actual_hostnames
+          - ansible_hostname | lower == cve_requested_hostname | lower
         fail_msg: >-
-          Inventory target does not match requested host
-          {{ cve_requested_hostname }}.
-          Actual names: {{ cve_actual_hostnames }}.
-          Assessment stopped.
+          Inventory target does not match the hostname
+          investigated by Lightspeed.
 
     # =========================================================
-    # 6. VALIDATE OPERATING SYSTEM
+    # 6. VALIDATE RHEL VERSION
     # =========================================================
 
-    - name: Validate target operating system
+    - name: Validate operating system
       ansible.builtin.assert:
         that:
           - ansible_distribution == 'RedHat'
           - ansible_distribution_major_version == '9'
         fail_msg: >-
-          This initial assessment supports RHEL 9 only.
+          This initial playbook supports RHEL 9 only.
           Detected {{ ansible_distribution }}
           {{ ansible_distribution_version }}.
 
     # =========================================================
-    # 7. VALIDATE AFFECTED PACKAGE IDENTIFIERS
-    # =========================================================
-
-    - name: Validate affected package identifiers
-      ansible.builtin.assert:
-        that:
-          - item is match('^.+-(?:[0-9]+:)?[^-]+-[^-]+[.][^.]+$')
-        fail_msg: >-
-          Invalid or unsupported package NEVRA received
-          from Lightspeed: {{ item }}
-      loop: "{{ cve_affected_packages }}"
-
-    # =========================================================
-    # 8. COLLECT INSTALLED RPM PACKAGES
+    # 7. COLLECT INSTALLED PACKAGE INFORMATION
     # =========================================================
 
     - name: Collect installed RPM package facts
       ansible.builtin.package_facts:
         manager: auto
 
-    - name: Initialize local package assessment
+    - name: Initialize package assessment results
       ansible.builtin.set_fact:
         cve_local_package_results: []
 
-    - name: Compare reported affected packages with installed RPM database
+    - name: Validate affected package NEVRA format
+      ansible.builtin.assert:
+        that:
+          - item is match('^.+-[0-9]+:[^-]+-.+\\.[^.]+$')
+        fail_msg: "Unsupported package identifier: {{ item }}"
+      loop: "{{ cve_affected_packages }}"
+
+    - name: Compare Lightspeed packages with local RPM database
       ansible.builtin.set_fact:
         cve_local_package_results: >-
           {{
@@ -162,21 +129,23 @@
               {
                 'reported_nevra': item,
                 'package_name': cve_package_name,
-                'installed': cve_package_name in ansible_facts.packages,
-                'installed_records': ansible_facts.packages.get(cve_package_name, [])
+                'package_name_installed':
+                  cve_package_name in ansible_facts.packages,
+                'installed_records':
+                  ansible_facts.packages.get(cve_package_name, [])
               }
             ]
           }}
       vars:
         cve_package_name: >-
-          {{ item | regex_replace('-(?:[0-9]+:)?[^-]+-[^-]+[.][^.]+$', '') }}
+          {{ item | regex_replace('^(.+)-[0-9]+:[^-]+-.+\\.[^.]+$', '\\1') }}
       loop: "{{ cve_affected_packages }}"
 
     # =========================================================
-    # 9. QUERY AVAILABLE SECURITY UPDATES
+    # 8. QUERY AVAILABLE SECURITY ADVISORIES
     # =========================================================
 
-    - name: Query available security updates from enabled repositories
+    - name: Query available security updates
       ansible.builtin.command:
         argv:
           - dnf
@@ -189,10 +158,10 @@
       failed_when: false
 
     # =========================================================
-    # 10. QUERY INSTALLED SECURITY ADVISORIES
+    # 9. QUERY INSTALLED SECURITY ADVISORIES
     # =========================================================
 
-    - name: Query security advisories listed as installed
+    - name: Query installed security advisories
       ansible.builtin.command:
         argv:
           - dnf
@@ -205,29 +174,26 @@
       failed_when: false
 
     # =========================================================
-    # 11. IDENTIFY AVAILABLE HOST-SPECIFIC ADVISORIES
+    # 10. FIND HOST ADVISORIES AVAILABLE LOCALLY
     # =========================================================
 
-    - name: Initialize available host advisory list
+    - name: Initialize available advisory list
       ansible.builtin.set_fact:
         cve_available_host_advisories: []
 
-    - name: Identify host advisories available in enabled repositories
+    - name: Match Lightspeed host advisories against DNF
       ansible.builtin.set_fact:
         cve_available_host_advisories: >-
           {{ cve_available_host_advisories + [item] }}
       loop: "{{ cve_host_advisories }}"
       when: >-
-        (
-          cve_dnf_available_security.stdout | default('')
-          | regex_search('(?m)^\\s*' ~ item ~ '\\s')
-        ) is not none
+        item in (cve_dnf_available_security.stdout | default(''))
 
     # =========================================================
-    # 12. QUERY DETAILS OF AVAILABLE ADVISORIES
+    # 11. QUERY SPECIFIC ADVISORY DETAILS
     # =========================================================
 
-    - name: Query detailed metadata for available host advisories
+    - name: Query details of available host advisories
       ansible.builtin.command:
         argv:
           - dnf
@@ -240,62 +206,44 @@
       failed_when: false
 
     # =========================================================
-    # 13. BUILD ADVISORY ASSESSMENT
+    # 12. CONFIRM CVE IN ADVISORY METADATA
     # =========================================================
 
-    - name: Initialize advisory assessment results
+    - name: Initialize confirmed advisory list
       ansible.builtin.set_fact:
-        cve_advisory_results: []
+        cve_confirmed_available_advisories: []
 
-    - name: Build host advisory assessment
+    - name: Confirm requested CVE in available advisory details
       ansible.builtin.set_fact:
-        cve_advisory_results: >-
-          {{
-            cve_advisory_results + [
-              {
-                'advisory': item,
-                'available_in_enabled_repositories':
-                  item in cve_available_host_advisories,
-                'listed_as_installed':
-                  (
-                    (
-                      cve_dnf_installed_security.stdout | default('')
-                      | regex_search('(?m)^\\s*' ~ item ~ '\\s')
-                    ) is not none
-                  ),
-                'cve_confirmed_in_advisory_metadata':
-                  cve_requested_id in (cve_advisory_detail.stdout | default('')),
-                'dnf_info_rc': cve_advisory_detail.rc | default(none)
-              }
-            ]
-          }}
-      vars:
-        cve_advisory_detail: >-
-          {{
-            (
-              cve_dnf_advisory_details.results | default([])
-              | selectattr('item', 'equalto', item)
-              | list
-              | first
-            ) | default({})
-          }}
+        cve_confirmed_available_advisories: >-
+          {{ cve_confirmed_available_advisories + [item.item] }}
+      loop: "{{ cve_dnf_advisory_details.results | default([]) }}"
+      when:
+        - item.rc | default(1) | int == 0
+        - cve_requested_id in (item.stdout | default(''))
+
+    # =========================================================
+    # 13. IDENTIFY INSTALLED HOST ADVISORIES
+    # =========================================================
+
+    - name: Initialize installed host advisory list
+      ansible.builtin.set_fact:
+        cve_installed_host_advisories: []
+
+    - name: Match installed advisories
+      ansible.builtin.set_fact:
+        cve_installed_host_advisories: >-
+          {{ cve_installed_host_advisories + [item] }}
       loop: "{{ cve_host_advisories }}"
+      when: >-
+        item in (cve_dnf_installed_security.stdout | default(''))
 
     # =========================================================
-    # 14. VALIDATE DNF QUERY RESULTS
+    # 14. CALCULATE QUERY STATUS
     # =========================================================
 
-    - name: Calculate DNF advisory query failures
+    - name: Determine DNF query status
       ansible.builtin.set_fact:
-        cve_advisory_detail_failures: >-
-          {{
-            cve_dnf_advisory_details.results | default([])
-            | selectattr('rc', 'defined')
-            | rejectattr('rc', 'equalto', 0)
-            | list
-            | length
-          }}
-
         cve_dnf_queries_successful: >-
           {{
             (cve_dnf_available_security.rc | default(1) | int == 0)
@@ -306,48 +254,28 @@
               cve_dnf_advisory_details.results | default([])
               | selectattr('rc', 'defined')
               | rejectattr('rc', 'equalto', 0)
-              | list
-              | length == 0
+              | list | length == 0
             )
           }}
 
     # =========================================================
-    # 15. CALCULATE PACKAGE AND ADVISORY STATUS
+    # 15. CALCULATE LOCAL PACKAGE STATUS
     # =========================================================
 
-    - name: Calculate installed affected package status
+    - name: Determine whether affected package names are installed
       ansible.builtin.set_fact:
-
         cve_any_affected_package_installed: >-
           {{
             cve_local_package_results
-            | selectattr('installed', 'equalto', true)
-            | list
-            | length > 0
-          }}
-
-        cve_pending_advisories: >-
-          {{
-            cve_advisory_results
-            | selectattr('available_in_enabled_repositories', 'equalto', true)
-            | selectattr('cve_confirmed_in_advisory_metadata', 'equalto', true)
-            | map(attribute='advisory')
-            | list
-          }}
-
-        cve_listed_installed_advisories: >-
-          {{
-            cve_advisory_results
-            | selectattr('listed_as_installed', 'equalto', true)
-            | map(attribute='advisory')
-            | list
+            | selectattr('package_name_installed', 'equalto', true)
+            | list | length > 0
           }}
 
     # =========================================================
     # 16. DETERMINE REMEDIATION CANDIDATE
     # =========================================================
 
-    - name: Determine whether a remediation candidate exists
+    - name: Determine remediation candidate
       ansible.builtin.set_fact:
         cve_remediation_candidate: >-
           {{
@@ -355,7 +283,7 @@
             and
             (cve_any_affected_package_installed | bool)
             and
-            (cve_pending_advisories | length > 0)
+            (cve_confirmed_available_advisories | length > 0)
           }}
 
         cve_assessment_outcome: >-
@@ -366,24 +294,28 @@
             'candidate_for_remediation_review'
             if (
               (cve_any_affected_package_installed | bool)
-              and (cve_pending_advisories | length > 0)
+              and (cve_confirmed_available_advisories | length > 0)
             )
-            else 'no_matching_pending_advisory_detected'
+            else
+            'no_matching_pending_advisory_detected'
           }}
 
     # =========================================================
     # 17. DISPLAY ASSESSMENT SUMMARY
     # =========================================================
 
-    - name: Display CVE local assessment summary
+    - name: Display CVE local assessment result
       ansible.builtin.debug:
         msg:
-          target_hostname: "{{ ansible_hostname }}"
+          hostname: "{{ ansible_hostname }}"
           cve_id: "{{ cve_requested_id }}"
-          reported_packages: "{{ cve_affected_packages }}"
+          system_uuid: "{{ cve_system_uuid }}"
+          lightspeed_packages: "{{ cve_affected_packages }}"
           local_package_results: "{{ cve_local_package_results }}"
-          host_advisories: "{{ cve_advisory_results }}"
-          pending_advisories: "{{ cve_pending_advisories }}"
+          host_advisories: "{{ cve_host_advisories }}"
+          available_advisories: "{{ cve_available_host_advisories }}"
+          confirmed_cve_advisories: "{{ cve_confirmed_available_advisories }}"
+          installed_advisories: "{{ cve_installed_host_advisories }}"
           assessment_outcome: "{{ cve_assessment_outcome }}"
           remediation_candidate: "{{ cve_remediation_candidate }}"
 
@@ -391,44 +323,36 @@
     # 18. PUBLISH RESULTS TO AUTOMATION ORCHESTRATOR
     # =========================================================
 
-    - name: Publish assessment artifacts to Automation Orchestrator
+    - name: Publish CVE assessment artifacts
       ansible.builtin.set_stats:
         aggregate: false
         per_host: false
         data:
-
           ao_assessment_status: >-
             {{ 'completed' if cve_dnf_queries_successful | bool else 'incomplete' }}
 
           ao_assessment_outcome: "{{ cve_assessment_outcome }}"
 
           ao_target_hostname: "{{ ansible_hostname }}"
-
           ao_requested_cve: "{{ cve_requested_id }}"
-
           ao_system_uuid: "{{ cve_system_uuid }}"
 
           ao_lightspeed_rhel_version: "{{ cve_lightspeed_rhel_version }}"
-
           ao_actual_rhel_version: >-
             {{ ansible_distribution }} {{ ansible_distribution_version }}
 
-          ao_affected_packages: "{{ cve_local_package_results }}"
+          ao_package_results: "{{ cve_local_package_results }}"
 
-          ao_any_affected_package_installed: "{{ cve_any_affected_package_installed | bool }}"
+          ao_any_affected_package_installed: >-
+            {{ cve_any_affected_package_installed | bool }}
 
-          ao_host_advisories: "{{ cve_advisory_results }}"
-
-          ao_pending_host_advisories: "{{ cve_pending_advisories }}"
-
-          ao_listed_installed_host_advisories: "{{ cve_listed_installed_advisories }}"
+          ao_host_advisories: "{{ cve_host_advisories }}"
+          ao_available_host_advisories: "{{ cve_available_host_advisories }}"
+          ao_confirmed_available_advisories: "{{ cve_confirmed_available_advisories }}"
+          ao_installed_host_advisories: "{{ cve_installed_host_advisories }}"
 
           ao_dnf_queries_successful: "{{ cve_dnf_queries_successful | bool }}"
 
           ao_patch_candidate_detected: "{{ cve_remediation_candidate | bool }}"
 
-          ao_triage_reason: "{{ cve_triage_reason }}"
-
-          ao_dnf_available_security_output: "{{ cve_dnf_available_security.stdout_lines | default([]) }}"
-
-          ao_dnf_installed_security_output: "{{ cve_dnf_installed_security.stdout_lines | default([]) }}"
+          ao_triage_evidence: "{{ cve_triage_evidence }}"

@@ -2,6 +2,7 @@ collections:
 # - name: kubernetes.core
 # - name: vmware.vmware_rest
 - name: community.general
+- name: containers.podman
 # - name: kubevirt.core
 # - name: infra.convert2rhel
 # - name: infra.leapp

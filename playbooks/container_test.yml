@@ -211,10 +211,14 @@
             name: "{{ cve_vulnerable_image }}"
             state: build
             path: "{{ cve_workdir }}"
-            file: "{{ cve_workdir }}/Containerfile.vulnerable"
             force: true
-            volume:
-              - "{{ cve_entitlement_mount }}"
+            build:
+              file: "{{ cve_workdir }}/Containerfile.vulnerable"
+              volume:
+                - "{{ cve_entitlement_mount }}"
+              force_rm: true
+              rm: true
+
 
         # -----------------------------------------------------
         # 9. PRE-PATCH PACKAGE VERIFICATION
@@ -289,15 +293,20 @@
         # 12. BUILD PATCHED IMAGE AUTOMATICALLY
         # -----------------------------------------------------
 
+
         - name: Build patched image
           containers.podman.podman_image:
             name: "{{ cve_patched_image }}"
             state: build
             path: "{{ cve_workdir }}"
-            file: "{{ cve_workdir }}/Containerfile.patched"
             force: true
-            volume:
-              - "{{ cve_entitlement_mount }}"
+            build:
+              file: "{{ cve_workdir }}/Containerfile.patched"
+              volume:
+                - "{{ cve_entitlement_mount }}"
+              force_rm: true
+              rm: true
+
 
         # -----------------------------------------------------
         # 13. POST-PATCH VERIFICATION

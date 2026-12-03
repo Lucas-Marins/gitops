@@ -114,6 +114,19 @@
       ansible.builtin.set_fact:
         cve_local_package_results: []
 
+
+    - name: Debug package name extraction
+      ansible.builtin.debug:
+        msg:
+          reported_nevra: "{{ item }}"
+          extracted_package_name: "{{ item | regex_replace('-[0-9]+:.*$', '') }}"
+          found_in_rpm_database: >-
+            {{
+              (item | regex_replace('-[0-9]+:.*$', ''))
+              in ansible_facts.packages
+            }}
+      loop: "{{ cve_affected_packages }}"
+
     - name: Compare Lightspeed packages with local RPM database
       ansible.builtin.set_fact:
         cve_local_package_results: >-
@@ -132,6 +145,7 @@
       vars:
         cve_package_name: "{{ item | regex_replace('-[0-9]+:.*$', '') }}"
       loop: "{{ cve_affected_packages }}"
+
 
     - name: Display local package assessment
       ansible.builtin.debug:

@@ -441,7 +441,7 @@
             per_host: false
             data:
               ao_safe_to_deploy: >-
-                {{ 'true' if cve_test_passed | bool else 'false' }}
+                {{ 'true' if (cve_test_passed | bool) else 'false' }}
 
               ao_test_result: >-
                 {{ 'passed' if cve_test_passed | bool else 'failed' }}

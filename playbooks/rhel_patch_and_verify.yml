@@ -1,0 +1,165 @@
+
+---
+- name: CVE RHEL Remediation
+  hosts: all
+  gather_facts: false
+  become: true
+
+  tasks:
+
+    - name: Validate remediation inputs
+      ansible.builtin.assert:
+        that:
+          - cve_id is defined
+          - cve_id is match('^CVE-[0-9]{4}-[0-9]+$')
+          - cve_target_hostname is defined
+          - cve_target_hostname == inventory_hostname
+          - cve_advisory_ids is defined
+          - cve_package_results is defined
+          - cve_patch_candidate | bool
+        fail_msg: "Invalid remediation inputs or target mismatch."
+
+    - name: Normalize incoming data
+      ansible.builtin.set_fact:
+        cve_advisory_data: >-
+          {{
+            cve_advisory_ids
+            if cve_advisory_ids is sequence and cve_advisory_ids is not string
+            else (cve_advisory_ids | from_json)
+          }}
+        cve_package_data: >-
+          {{
+            cve_package_results
+            if cve_package_results is sequence and cve_package_results is not string
+            else (cve_package_results | from_json)
+          }}
+
+    - name: Validate advisory and package data
+      ansible.builtin.assert:
+        that:
+          - cve_advisory_data | length == 1
+          - cve_package_data | length > 0
+        fail_msg: "Expected one advisory and affected packages."
+
+    - name: Select advisory
+      ansible.builtin.set_fact:
+        cve_advisory_id: "{{ cve_advisory_data[0] }}"
+
+    - name: Build expected package versions
+      ansible.builtin.set_fact:
+        cve_expected_packages: >-
+          {{
+            (cve_expected_packages | default([])) + [
+              {
+                'name': item.package_name,
+                'version': item.installed_records[0].version,
+                'release': item.installed_records[0].release,
+                'arch': item.installed_records[0].arch,
+                'epoch': item.installed_records[0].epoch,
+                'old_line':
+                  item.package_name ~ '|'
+                  ~ item.installed_records[0].version ~ '|'
+                  ~ item.installed_records[0].release ~ '|'
+                  ~ item.installed_records[0].arch
+              }
+            ]
+          }}
+      loop: "{{ cve_package_data }}"
+      when:
+        - item.package_name_installed | bool
+        - item.installed_records | default([]) | length > 0
+
+    - name: Validate package baseline
+      ansible.builtin.assert:
+        that:
+          - cve_expected_packages | default([]) | length > 0
+          - item.epoch is none or item.epoch == 0 or item.epoch == '0'
+        fail_msg: "Unsupported RPM epoch or missing package baseline."
+      loop: "{{ cve_expected_packages }}"
+
+    - name: Read installed RPM versions before remediation
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'rpm',
+              '-q',
+              '--qf',
+              '%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n'
+            ] + (cve_expected_packages | map(attribute='name') | list)
+          }}
+      register: cve_pre_rpm
+      changed_when: false
+
+    - name: Confirm the target still has the assessed vulnerable versions
+      ansible.builtin.assert:
+        that:
+          - item.old_line in cve_pre_rpm.stdout_lines
+        fail_msg: >-
+          Package {{ item.name }} no longer matches the assessed baseline.
+          Run the assessment again before remediation.
+      loop: "{{ cve_expected_packages }}"
+
+    - name: Apply security advisory on RHEL host
+      ansible.builtin.command:
+        argv:
+          - dnf
+          - -y
+          - update-minimal
+          - "--advisory={{ cve_advisory_id }}"
+      register: cve_dnf_result
+      changed_when: true
+
+    - name: Read installed RPM versions after remediation
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'rpm',
+              '-q',
+              '--qf',
+              '%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}\n'
+            ] + (cve_expected_packages | map(attribute='name') | list)
+          }}
+      register: cve_post_rpm
+      changed_when: false
+
+    - name: Confirm affected packages were updated
+      ansible.builtin.assert:
+        that:
+          - >-
+            (
+              cve_post_rpm.stdout_lines
+              | select('match', '^' ~ item.name)
+              | list
+              | length
+            ) > 0
+          - item.old_line not in cve_post_rpm.stdout_lines
+        fail_msg: "Package {{ item.name }} was not updated successfully."
+      loop: "{{ cve_expected_packages }}"
+
+    - name: Refresh Red Hat Lightspeed inventory
+      ansible.builtin.command:
+        argv:
+          - insights-client
+      register: cve_insights_refresh
+      changed_when: false
+      failed_when: false
+
+    - name: Publish remediation results
+      ansible.builtin.set_stats:
+        aggregate: false
+        per_host: false
+        data:
+          ao_remediation_status: "completed"
+          ao_remediation_cve: "{{ cve_id }}"
+          ao_remediation_advisory: "{{ cve_advisory_id }}"
+          ao_remediation_hostname: "{{ inventory_hostname }}"
+          ao_remediation_pre_versions: "{{ cve_pre_rpm.stdout }}"
+          ao_remediation_post_versions: "{{ cve_post_rpm.stdout }}"
+          ao_lightspeed_refresh: >-
+            {{
+              'uploaded'
+              if cve_insights_refresh.rc == 0
+              else 'not_confirmed'
+            }}

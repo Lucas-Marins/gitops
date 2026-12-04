@@ -138,14 +138,6 @@
         fail_msg: "Package {{ item.name }} was not updated successfully."
       loop: "{{ cve_expected_packages }}"
 
-    - name: Refresh Red Hat Lightspeed inventory
-      ansible.builtin.command:
-        argv:
-          - insights-client
-      register: cve_insights_refresh
-      changed_when: false
-      failed_when: false
-
     - name: Publish remediation results
       ansible.builtin.set_stats:
         aggregate: false
@@ -157,9 +149,3 @@
           ao_remediation_hostname: "{{ inventory_hostname }}"
           ao_remediation_pre_versions: "{{ cve_pre_rpm.stdout }}"
           ao_remediation_post_versions: "{{ cve_post_rpm.stdout }}"
-          ao_lightspeed_refresh: >-
-            {{
-              'uploaded'
-              if cve_insights_refresh.rc == 0
-              else 'not_confirmed'
-            }}
